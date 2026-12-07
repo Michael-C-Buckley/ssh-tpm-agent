@@ -46,6 +46,9 @@ func (tk *ThreadKeyring) AddKey(name string, key []byte) error {
 }
 
 func (tk *ThreadKeyring) RemoveKey(name string) error {
+	if tk == nil || tk.removekey == nil {
+		return nil
+	}
 	cb := make(chan error)
 	tk.removekey <- &removekeyMsg{name, cb}
 	return <-cb

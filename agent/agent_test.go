@@ -229,3 +229,100 @@ func TestRemoveCertFromProxy(t *testing.T) {
 		})
 	}
 }
+
+func TestCompositeAgentEndToEnd(t *testing.T) {
+	tpm, err := simulator.OpenSimulator()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tpm.Close()
+
+	socket := path.Join(t.TempDir(), "socket")
+	unixList, err := net.ListenUnix("unix", &net.UnixAddr{Net: "unix", Name: socket})
+	if err != nil {
+		t.Fatalf("failed to listen on UNIX socket: %v", err)
+	}
+	defer unixList.Close()
+
+	pin := []byte("composite-pin")
+	ag := agent.NewAgent(unixList,
+		[]sshagent.ExtendedAgent{},
+		func() *keyring.ThreadKeyring { return &keyring.ThreadKeyring{} },
+		func() transport.TPMCloser { return tpm },
+		func() ([]byte, error) { return nil, nil },
+		func(_ key.SSHTPMKeys) ([]byte, *keyring.Key, error) { return pin, nil, nil },
+	)
+	defer ag.Stop()
+
+	conn, err := net.Dial("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	client := sshagent.NewClient(conn)
+
+	ck, err := key.NewCompositeSSHTPMKey(tpm, tpm2.TPMRHOwner, nil, pin, "composite-e2e")
+	if err != nil {
+		t.Fatalf("NewCompositeSSHTPMKey: %v", err)
+	}
+
+	_, err = client.Extension(agent.SSH_TPM_AGENT_ADD, agent.MarshalTPMKeyMsg(&sshagent.AddedKey{
+		PrivateKey: ck,
+		Comment:    ck.GetDescription(),
+	}))
+	if err != nil {
+		t.Fatalf("Extension(tpm-add-key): %v", err)
+	}
+
+	listed, err := client.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(listed) != 1 {
+		t.Fatalf("listed %d keys, want 1", len(listed))
+	}
+	if listed[0].Format != key.KeyAlgoMLDSA87P384 {
+		t.Fatalf("listed key format = %q, want %q", listed[0].Format, key.KeyAlgoMLDSA87P384)
+	}
+
+	msg := []byte("agent composite sign request payload")
+	sig, err := client.Sign(listed[0], msg)
+	if err != nil {
+		t.Fatalf("Sign over agent socket failed: %v", err)
+	}
+	if err := ck.PublicKey.Verify(msg, sig); err != nil {
+		t.Fatalf("Verify signature returned by agent failed: %v", err)
+	}
+
+	// Verify session-bind@openssh.com forwarding denial when DenyForwarded is enabled.
+	ag.SetDenyForwarded(true)
+	sessionBindFwd := ssh.Marshal(struct {
+		HostKey    []byte
+		SessionID  []byte
+		Signature  []byte
+		Forwarding byte
+	}{
+		HostKey:    []byte("hostkey"),
+		SessionID:  []byte("sessionid"),
+		Signature:  []byte("sig"),
+		Forwarding: 1,
+	})
+	if _, err := client.Extension("session-bind@openssh.com", sessionBindFwd); err != nil {
+		t.Fatalf("session-bind@openssh.com extension failed: %v", err)
+	}
+	if _, err := client.Sign(listed[0], msg); err == nil {
+		t.Fatal("expected forwarded sign request to be denied when DenyForwarded=true")
+	}
+
+	if err := client.Remove(listed[0]); err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	listed, err = client.List()
+	if err != nil {
+		t.Fatalf("List after remove: %v", err)
+	}
+	if len(listed) != 0 {
+		t.Fatalf("expected 0 keys after remove, got %d", len(listed))
+	}
+}

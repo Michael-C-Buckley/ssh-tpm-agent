@@ -26,6 +26,14 @@ type TPMKeyMsg struct {
 }
 
 func MarshalTPMKeyMsg(cert *sshagent.AddedKey) []byte {
+	var certBytes []byte
+	if cert.Certificate != nil {
+		certBytes = cert.Certificate.Marshal()
+	}
+	return MarshalTPMKeyMsgWithRawCert(cert, certBytes)
+}
+
+func MarshalTPMKeyMsgWithRawCert(cert *sshagent.AddedKey, certBytes []byte) []byte {
 	var req []byte
 	var constraints []byte
 
@@ -35,11 +43,6 @@ func MarshalTPMKeyMsg(cert *sshagent.AddedKey) []byte {
 
 	if cert.ConfirmBeforeUse {
 		constraints = append(constraints, agentConstrainConfirm)
-	}
-
-	var certBytes []byte
-	if cert.Certificate != nil {
-		certBytes = cert.Certificate.Marshal()
 	}
 
 	switch k := cert.PrivateKey.(type) {
@@ -57,15 +60,21 @@ func MarshalTPMKeyMsg(cert *sshagent.AddedKey) []byte {
 			CertBytes:   certBytes,
 			Constraints: constraints,
 		})
-
+	case *key.CompositeSSHTPMKey:
+		req = ssh.Marshal(TPMKeyMsg{
+			Type:        "TPMCOMPOSITEKEY",
+			PrivateKey:  k.Bytes(),
+			CertBytes:   certBytes,
+			Constraints: constraints,
+		})
 	}
 	return req
 }
 
-func ParseTPMKeyMsg(req []byte) (*key.SSHTPMKey, error) {
+func ParseTPMKeyMsg(req []byte) (key.SSHTPMKeys, error) {
 	var (
 		k      TPMKeyMsg
-		tpmkey *key.SSHTPMKey
+		tpmkey key.SSHTPMKeys
 		err    error
 	)
 
@@ -80,22 +89,37 @@ func ParseTPMKeyMsg(req []byte) (*key.SSHTPMKey, error) {
 		}
 	}
 
-	if tpmkey != nil && len(k.Constraints) != 0 {
+	if tpmkey == nil {
+		return nil, errors.New("agent: empty TPM key message")
+	}
+
+	if len(k.Constraints) != 0 {
 		if err := setConstraints(tpmkey, k.Constraints); err != nil {
 			return nil, err
 		}
 	}
 
 	if len(k.CertBytes) != 0 {
-		pubKey, err := ssh.ParsePublicKey(k.CertBytes)
-		if err != nil {
-			return nil, err
+		switch tk := tpmkey.(type) {
+		case *key.SSHTPMKey:
+			pubKey, err := ssh.ParsePublicKey(k.CertBytes)
+			if err != nil {
+				return nil, err
+			}
+			cert, ok := pubKey.(*ssh.Certificate)
+			if !ok {
+				return nil, errors.New("agent: bad tpm thing")
+			}
+			tk.Certificate = cert
+		case *key.CompositeSSHTPMKey:
+			cert, err := key.ParseCompositeCert(k.CertBytes)
+			if err != nil {
+				return nil, err
+			}
+			tk.Certificate = cert
+		default:
+			return nil, errors.New("agent: certificates unsupported for this TPM key type")
 		}
-		cert, ok := pubKey.(*ssh.Certificate)
-		if !ok {
-			return nil, errors.New("agent: bad tpm thing")
-		}
-		tpmkey.Certificate = cert
 	}
 
 	return tpmkey, nil

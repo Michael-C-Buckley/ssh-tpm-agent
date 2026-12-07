@@ -10,6 +10,7 @@ import (
 	"github.com/google/go-tpm/tpm2/transport"
 	"golang.org/x/crypto/cryptobyte"
 	"golang.org/x/crypto/cryptobyte/asn1"
+	"golang.org/x/crypto/ssh"
 )
 
 var (
@@ -158,6 +159,23 @@ func (h *HierSSHTPMKey) FlushHandle(tpm transport.TPMCloser) {
 
 func (h *HierSSHTPMKey) Signer(keyring *keyring.ThreadKeyring, ownerAuth func() ([]byte, error), tpm func() transport.TPMCloser, auth func(*keyfile.TPMKey) ([]byte, *keyring.Key, error)) *SSHKeySigner {
 	return NewSSHKeySigner(h, keyring, ownerAuth, tpm, auth)
+}
+
+func (h *HierSSHTPMKey) SSHSigner(kr *keyring.ThreadKeyring, ownerAuth func() ([]byte, error), tpm func() transport.TPMCloser, auth func(SSHTPMKeys) ([]byte, *keyring.Key, error)) (ssh.AlgorithmSigner, error) {
+	s, err := ssh.NewSignerFromSigner(h.Signer(
+		kr, ownerAuth, tpm,
+		func(_ *keyfile.TPMKey) ([]byte, *keyring.Key, error) {
+			return auth(h)
+		},
+	))
+	if err != nil {
+		return nil, err
+	}
+	as, ok := s.(ssh.AlgorithmSigner)
+	if !ok {
+		return nil, fmt.Errorf("hierarchy signer for %s does not implement ssh.AlgorithmSigner", h.Fingerprint())
+	}
+	return as, nil
 }
 
 func CreateHierarchyKey(tpm transport.TPMCloser, keytype tpm2.TPMAlgID, hier tpm2.TPMHandle, desc string) (*HierSSHTPMKey, error) {

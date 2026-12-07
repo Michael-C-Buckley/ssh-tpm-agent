@@ -61,6 +61,7 @@ func main() {
 	if flag.NArg() == 0 && caURL == "" {
 		sshdir := utils.SSHDir()
 		paths = []string{
+			fmt.Sprintf("%s/id_mldsa87_p384.tpm", sshdir),
 			fmt.Sprintf("%s/id_ecdsa.tpm", sshdir),
 			fmt.Sprintf("%s/id_rsa.tpm", sshdir),
 		}
@@ -105,13 +106,13 @@ func main() {
 		if _, err = client.Extension(agent.SSH_TPM_AGENT_ADD, agent.MarshalTPMKeyMsg(
 			&sshagent.AddedKey{
 				PrivateKey:       k,
-				Comment:          k.Description,
+				Comment:          k.GetDescription(),
 				ConfirmBeforeUse: confirm,
 			},
 		)); err != nil {
 			log.Fatal(err)
 		}
-		fmt.Printf("Identity added: %s (%s)\n", path, k.Description)
+		fmt.Printf("Identity added: %s (%s)\n", path, k.GetDescription())
 		if confirm {
 			fmt.Printf("The user must confirm each use of the key\n")
 		}
@@ -122,26 +123,38 @@ func main() {
 			if err != nil {
 				log.Fatalf("failed reading certificate %s: %v", certStr, err)
 			}
-			pubKey, _, _, _, err := ssh.ParseAuthorizedKey(b)
-			if err != nil {
-				log.Fatalf("failed parsing ssh certificate %s: %v", certStr, err)
-			}
-
-			cert, ok := pubKey.(*ssh.Certificate)
-			if !ok {
-				log.Fatalf("failed parsing ssh certificate %s: not a certificate", certStr)
-			}
-			if _, err = client.Extension(agent.SSH_TPM_AGENT_ADD, agent.MarshalTPMKeyMsg(
-				&sshagent.AddedKey{
+			var msg []byte
+			switch k.(type) {
+			case *key.CompositeSSHTPMKey:
+				cert, _, err := key.ParseCompositeCertAuthorizedKey(b)
+				if err != nil {
+					log.Fatalf("failed parsing composite ssh certificate %s: %v", certStr, err)
+				}
+				msg = agent.MarshalTPMKeyMsgWithRawCert(&sshagent.AddedKey{
+					PrivateKey:       k,
+					Comment:          k.GetDescription(),
+					ConfirmBeforeUse: confirm,
+				}, cert.Blob)
+			default:
+				pubKey, _, _, _, err := ssh.ParseAuthorizedKey(b)
+				if err != nil {
+					log.Fatalf("failed parsing ssh certificate %s: %v", certStr, err)
+				}
+				cert, ok := pubKey.(*ssh.Certificate)
+				if !ok {
+					log.Fatalf("failed parsing ssh certificate %s: not a certificate", certStr)
+				}
+				msg = agent.MarshalTPMKeyMsg(&sshagent.AddedKey{
 					PrivateKey:       k,
 					Certificate:      cert,
-					Comment:          k.Description,
+					Comment:          k.GetDescription(),
 					ConfirmBeforeUse: confirm,
-				},
-			)); err != nil {
+				})
+			}
+			if _, err = client.Extension(agent.SSH_TPM_AGENT_ADD, msg); err != nil {
 				log.Fatal(err)
 			}
-			fmt.Printf("Identity added: %s (%s)\n", certStr, k.Description)
+			fmt.Printf("Identity added: %s (%s)\n", certStr, k.GetDescription())
 		}
 
 	}

@@ -23,6 +23,23 @@ exists .ssh/id_rsa.pub
 exists .ssh/id_rsa.tpm
 rm .ssh
 
+# Check that we can create mldsa87-p384 composite keys, print pubkey, and rotate PIN
+exec ssh-tpm-keygen -t mldsa87-p384 -N 1234
+exists .ssh/id_mldsa87_p384.pub
+exists .ssh/id_mldsa87_p384.tpm
+grep '^ssh-mldsa87-p384 ' .ssh/id_mldsa87_p384.pub
+exec ssh-tpm-keygen --print-pubkey .ssh/id_mldsa87_p384.tpm
+stdout '^ssh-mldsa87-p384 '
+exec ssh-tpm-keygen -p -P 1234 -N 5678 -f .ssh/id_mldsa87_p384.tpm
+stdout 'new passphrase'
+cp .ssh/id_mldsa87_p384.tpm comp_changed.tpm
+! exec ssh-tpm-keygen -p -P 1234 -N 9999 -f .ssh/id_mldsa87_p384.tpm
+stderr 'Failed changing passphrase on the key'
+cmp .ssh/id_mldsa87_p384.tpm comp_changed.tpm
+exec ssh-tpm-keygen -p -P 5678 -N 1234 -f .ssh/id_mldsa87_p384.tpm
+stdout 'new passphrase'
+rm .ssh comp_changed.tpm
+
 # Check if we can give it a new name
 stdin save_name.txt
 exec ssh-tpm-keygen

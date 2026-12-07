@@ -48,6 +48,9 @@ Options:
 
     --confirm-loaded       Require confirmation via SSH_ASKPASS for all preloaded keys.
 
+    --deny-forwarded       Deny signing with TPM keys on forwarded agent connections
+                           (detected via session-bind@openssh.com).
+
     -o, --owner-password   Ask for the owner password.
 
     --no-cache             The agent will not cache key passwords.
@@ -116,7 +119,7 @@ func main() {
 		socketPath, keyDir               string
 		swtpmFlag, printSocketFlag       bool
 		installUserUnits, system, noLoad bool
-		confirmLoaded                    bool
+		confirmLoaded, denyForwarded     bool
 		askOwnerPassword, debugMode      bool
 		noCache                          bool
 		hierarchy                        string
@@ -133,6 +136,7 @@ func main() {
 	flag.BoolVar(&system, "install-system", false, "install systemd user units")
 	flag.BoolVar(&noLoad, "no-load", false, "don't load TPM sealed keys")
 	flag.BoolVar(&confirmLoaded, "confirm-loaded", false, "require confirmation for all preloaded keys")
+	flag.BoolVar(&denyForwarded, "deny-forwarded", false, "deny signing on forwarded agent connections")
 	flag.BoolVar(&askOwnerPassword, "o", false, "ask for the owner password")
 	flag.BoolVar(&askOwnerPassword, "owner-password", false, "ask for the owner password")
 	flag.BoolVar(&debugMode, "d", false, "debug mode")
@@ -279,6 +283,8 @@ func main() {
 			return nil, nil, fmt.Errorf("failed getting pin for key: %w", err)
 		},
 	)
+
+	agent.SetDenyForwarded(denyForwarded)
 
 	// Signal handling
 	c := make(chan os.Signal, 1)

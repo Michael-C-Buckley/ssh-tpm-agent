@@ -53,13 +53,13 @@ func parseConstraints(constraints []byte) (lifetimeSecs uint32, confirmBeforeUse
 	return
 }
 
-func setConstraints(k *key.SSHTPMKey, constraintBytes []byte) error {
+func setConstraints(k key.SSHTPMKeys, constraintBytes []byte) error {
 	_, confirmBeforeUse, err := parseConstraints(constraintBytes)
 	if err != nil {
 		return err
 	}
 
 	// LifetimeSecs is not yet supported by ssh-tpm-agent
-	k.ConfirmBeforeUse = confirmBeforeUse
+	k.SetConfirmBeforeUse(confirmBeforeUse)
 	return nil
 }

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/user"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -44,14 +45,16 @@ Options:
     -C                     Provide a comment with the key.
     -f                     Output keyfile.
     -N                     passphrase for the key.
-    -t ecdsa | rsa         Specify the type of key to create. Defaults to ecdsa
+    -t ecdsa | rsa | mldsa87-p384
+                           Specify the type of key to create. Defaults to ecdsa
     -b bits                Number of bits in the key to create.
                                rsa: 2048 (default)
                                ecdsa: 256 (default) | 384 | 521
     -p                     Change keyfile passphrase
     -P                     Old passphrase for keyfile
     -I, --import PATH      Import existing key into ssh-tpm-agent.
-    -A                     Generate host keys for all key types (rsa and ecdsa).
+    -A                     Generate host keys for all supported key types
+                           (rsa, ecdsa, and mldsa87-p384 when TPM supports P-384).
     --hierarchy HIERARCHY  Hierarchy to create the persistent public key under.
                            Only useable with -A.
                                owner, o (default)
@@ -109,6 +112,42 @@ func getOwnerPassword() ([]byte, error) {
 	return askpass.ReadPassphrase("Enter owner password: ", askpass.RP_ALLOW_STDIN)
 }
 
+func writeFileAtomic(filename string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(filename)
+	tmp, err := os.CreateTemp(dir, ".ssh-tpm-keygen-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filename); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func doHostKeys(tpm transport.TPMCloser, outputFile string, ownerPassword []byte, hierarchy string) {
 	// Mimics the `ssh-keygen -A -f ./something` behaviour
 	outputPath := "/etc/ssh"
@@ -163,7 +202,29 @@ func doHostKeys(tpm transport.TPMCloser, outputFile string, ownerPassword []byte
 				log.Fatal(err)
 			}
 
-			if err := os.WriteFile(privatekeyFilename, sshkey.Bytes(), 0o600); err != nil {
+			if err := writeFileAtomic(privatekeyFilename, sshkey.Bytes(), 0o600); err != nil {
+				log.Fatal(err)
+			}
+			slog.Info("Wrote private key", slog.String("filename", privatekeyFilename))
+		}
+	}
+
+	// Generate composite mldsa87-p384 host key when not using hierarchy mode
+	// and the TPM supports NIST P-384 + SHA-384.
+	if hierarchy == "" && key.SupportsMLDSA87P384(tpm) {
+		filename := "ssh_tpm_host_mldsa87_p384_key"
+		privatekeyFilename := path.Join(outputPath, filename+".tpm")
+		pubkeyFilename := path.Join(outputPath, filename+".pub")
+		if !utils.FileExists(privatekeyFilename) && !utils.FileExists(pubkeyFilename) {
+			slog.Info("Generating new host key", slog.String("algorithm", "MLDSA87-P384"))
+			ck, err := key.NewCompositeSSHTPMKey(tpm, tpm2.TPMRHOwner, ownerPassword, nil, defaultComment())
+			if err != nil {
+				log.Fatal(err)
+			}
+			if err := os.WriteFile(pubkeyFilename, ck.AuthorizedKey(), 0o644); err != nil {
+				log.Fatal(err)
+			}
+			if err := writeFileAtomic(privatekeyFilename, ck.Bytes(), 0o600); err != nil {
 				log.Fatal(err)
 			}
 			slog.Info("Wrote private key", slog.String("filename", privatekeyFilename))
@@ -187,8 +248,8 @@ func doChangePin(tpm transport.TPMCloser, passphrase, keyPin, ownerPassword []by
 		return fmt.Errorf("failed decoding TPM key %s: %w", filename, err)
 	}
 
-	if k.Description != "" {
-		fmt.Printf("Key has comment '%s'\n", k.Description)
+	if k.GetDescription() != "" {
+		fmt.Printf("Key has comment '%s'\n", k.GetDescription())
 	}
 	if outputFile == "" {
 		f, err := askpass.ReadPassphrase(fmt.Sprintf("Enter file in which the key is (%s): ", filename), askpass.RP_ALLOW_STDIN|askpass.RPP_ECHO_ON)
@@ -223,11 +284,20 @@ func doChangePin(tpm transport.TPMCloser, passphrase, keyPin, ownerPassword []by
 		fmt.Println()
 	}
 
-	if err := keyfile.ChangeAuth(tpm, ownerPassword, k.TPMKey, passphrase, keyPin); err != nil {
-		log.Fatalf("Failed changing passphrase on the key: %v", err)
+	switch tk := k.(type) {
+	case *key.SSHTPMKey:
+		if err := keyfile.ChangeAuth(tpm, ownerPassword, tk.TPMKey, passphrase, keyPin); err != nil {
+			log.Fatalf("Failed changing passphrase on the key: %v", err)
+		}
+	case *key.CompositeSSHTPMKey:
+		if err := tk.ChangeAuth(tpm, ownerPassword, passphrase, keyPin); err != nil {
+			log.Fatalf("Failed changing passphrase on the key: %v", err)
+		}
+	default:
+		return fmt.Errorf("changing passphrase is not supported for %T", k)
 	}
 
-	if err := os.WriteFile(filename, k.Bytes(), 0o600); err != nil {
+	if err := writeFileAtomic(filename, k.Bytes(), 0o600); err != nil {
 		return fmt.Errorf("failed writing TPM key %s: %w", filename, err)
 	}
 
@@ -455,15 +525,7 @@ func doImportWrappedKey(tpm transport.TPMCloser, ownerPassword, pem []byte) (*ke
 	return k, nil
 }
 
-func doCreateSSHKey(tpm transport.TPMCloser, ownerPassword []byte, keyPin string, keyParentHandle tpm2.TPMHandle, keyType string, comment string, bits int) (*key.SSHTPMKey, error) {
-	var tpmkeyType tpm2.TPMAlgID
-	switch keyType {
-	case "ecdsa":
-		tpmkeyType = tpm2.TPMAlgECC
-	case "rsa":
-		tpmkeyType = tpm2.TPMAlgRSA
-	}
-
+func doCreateSSHKey(tpm transport.TPMCloser, ownerPassword []byte, keyPin string, keyParentHandle tpm2.TPMHandle, keyType string, comment string, bits int) (key.SSHTPMKeys, error) {
 	var pin []byte
 	if keyPin != "" {
 		pin = []byte(keyPin)
@@ -473,6 +535,20 @@ func doCreateSSHKey(tpm transport.TPMCloser, ownerPassword []byte, keyPin string
 			log.Fatal(err)
 		}
 		pin = []byte(pinInput)
+	}
+
+	if keyType == "mldsa87-p384" {
+		return key.NewCompositeSSHTPMKey(tpm, keyParentHandle, ownerPassword, pin, comment)
+	}
+
+	var tpmkeyType tpm2.TPMAlgID
+	switch keyType {
+	case "ecdsa":
+		tpmkeyType = tpm2.TPMAlgECC
+	case "rsa":
+		tpmkeyType = tpm2.TPMAlgRSA
+	default:
+		return nil, fmt.Errorf("unsupported key type %q", keyType)
 	}
 
 	k, err := key.NewSSHTPMKey(tpm, tpmkeyType, bits, ownerPassword,
@@ -562,6 +638,11 @@ func main() {
 			fmt.Printf(" %d", alg)
 		}
 		fmt.Println("\nrsa bit lengths: 2048")
+		if key.SupportsMLDSA87P384(tpm) {
+			fmt.Printf("mldsa87-p384: supported (srk: %s)\n", key.SRKProfileName(key.SupportedSRKProfile(tpm)))
+		} else {
+			fmt.Println("mldsa87-p384: unsupported (requires TPM NIST P-384 and SHA-384)")
+		}
 		os.Exit(0)
 	}
 
@@ -625,6 +706,17 @@ func main() {
 		}
 	case "rsa":
 		filename = "id_rsa"
+	case "mldsa87-p384", key.KeyAlgoMLDSA87P384:
+		keyType = "mldsa87-p384"
+		filename = "id_mldsa87_p384"
+		if hierarchy != "" {
+			log.Fatal("--hierarchy is not supported with mldsa87-p384 composite keys")
+		}
+		if !key.SupportsMLDSA87P384(tpm) {
+			log.Fatal("TPM does not support NIST P-384 and SHA-384 required for mldsa87-p384")
+		}
+	default:
+		log.Fatalf("unsupported key type %q (supported: ecdsa, rsa, mldsa87-p384)", keyType)
 	}
 
 	if outputFile != "" {
@@ -643,7 +735,7 @@ func main() {
 	// If we don't need to write a public key
 	var writePubKey bool
 
-	var k *key.SSHTPMKey
+	var k key.SSHTPMKeys
 
 	if importKey != "" {
 		pem, err := os.ReadFile(importKey)
@@ -698,7 +790,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	if err := os.WriteFile(privatekeyFilename, k.Bytes(), 0o600); err != nil {
+	if err := writeFileAtomic(privatekeyFilename, k.Bytes(), 0o600); err != nil {
 		log.Fatalf("failed writing key %s: %v", privatekeyFilename, err)
 	}
 	fmt.Printf("Your identification has been saved in %s\n", privatekeyFilename)

@@ -17,7 +17,6 @@ import (
 	"sync"
 	"time"
 
-	keyfile "github.com/foxboron/go-tpm-keyfiles"
 	"github.com/foxboron/ssh-tpm-agent/askpass"
 	"github.com/foxboron/ssh-tpm-agent/internal/keyring"
 	"github.com/foxboron/ssh-tpm-agent/key"
@@ -34,22 +33,33 @@ var (
 	ErrOperationUnsupported = errors.New("operation unsupported")
 	ErrNoMatchPrivateKeys   = errors.New("no private keys match the requested public key")
 	ErrUserDeniedConfirm    = errors.New("agent: user declined key confirmation")
+	ErrForwardedDenied      = errors.New("agent: signing on forwarded connection denied")
 )
 
-var SSH_TPM_AGENT_ADD = "tpm-add-key"
+var (
+	SSH_TPM_AGENT_ADD      = "tpm-add-key"
+	sshAgentSessionBindExt = "session-bind@openssh.com"
+)
 
 type Agent struct {
-	mu       sync.Mutex
-	tpm      func() transport.TPMCloser
-	op       func() ([]byte, error)
-	pin      func(key.SSHTPMKeys) ([]byte, *keyring.Key, error)
-	listener *net.UnixListener
-	quit     chan any
-	wg       sync.WaitGroup
-	keyring  func() *keyring.ThreadKeyring
-	keys     []key.SSHTPMKeys
-	hierkeys []*key.HierSSHTPMKey
-	agents   []agent.ExtendedAgent
+	mu            sync.Mutex
+	tpm           func() transport.TPMCloser
+	op            func() ([]byte, error)
+	pin           func(key.SSHTPMKeys) ([]byte, *keyring.Key, error)
+	listener      *net.UnixListener
+	quit          chan any
+	wg            sync.WaitGroup
+	keyring       func() *keyring.ThreadKeyring
+	keys          []key.SSHTPMKeys
+	hierkeys      []*key.HierSSHTPMKey
+	agents        []agent.ExtendedAgent
+	denyForwarded bool
+}
+
+func (a *Agent) SetDenyForwarded(deny bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.denyForwarded = deny
 }
 
 var _ agent.ExtendedAgent = &Agent{}
@@ -117,13 +127,7 @@ func (a *Agent) signers() ([]ssh.Signer, error) {
 	}
 
 	for _, k := range a.keys {
-		s, err := ssh.NewSignerFromSigner(k.Signer(
-			a.keyring(), a.op, a.tpm,
-			func(_ *keyfile.TPMKey) ([]byte, *keyring.Key, error) {
-				// Shimming the function to get the correct type
-				return a.pin(k)
-			}),
-		)
+		s, err := k.SSHSigner(a.keyring(), a.op, a.tpm, a.pin)
 		if err != nil {
 			return nil, fmt.Errorf("failed to prepare signer: %w", err)
 		}
@@ -164,10 +168,10 @@ func (a *Agent) List() ([]*agent.Key, error) {
 }
 
 func (a *Agent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
-	return a.signWithFlags(key, data, flags, "")
+	return a.signWithFlags(key, data, flags, "", false)
 }
 
-func (a *Agent) signWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags, peer string) (*ssh.Signature, error) {
+func (a *Agent) signWithFlags(pubKey ssh.PublicKey, data []byte, flags agent.SignatureFlags, peer string, forwarded bool) (*ssh.Signature, error) {
 	slog.Debug("called signwithflags")
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -177,11 +181,18 @@ func (a *Agent) signWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 	}
 
 	var wantKey []byte
-	wantKey = key.Marshal()
-	alg := key.Type()
+	wantKey = pubKey.Marshal()
+	alg := pubKey.Type()
 
-	// Unwrap the ssh.Certificate PublicKey
-	if strings.Contains(alg, "cert") {
+	// Unwrap certificate public keys (including ssh-mldsa87-p384-cert).
+	if alg == key.CertAlgoMLDSA87P384 {
+		compCert, err := key.ParseCompositeCert(wantKey)
+		if err != nil {
+			return nil, err
+		}
+		wantKey = compCert.InnerKey.Marshal()
+		alg = compCert.InnerKey.Type()
+	} else if strings.Contains(alg, "cert") {
 		parsedCert, err := ssh.ParsePublicKey(wantKey)
 		if err != nil {
 			return nil, err
@@ -204,7 +215,11 @@ func (a *Agent) signWithFlags(key ssh.PublicKey, data []byte, flags agent.Signat
 		if !bytes.Equal(s.PublicKey().Marshal(), wantKey) {
 			continue
 		}
-		if err := a.confirmKeyUse(wantKey, peer); err != nil {
+		if forwarded && a.denyForwarded && a.ownsKey(wantKey) {
+			slog.Info("denied forwarded sign request for TPM key", slog.String("alg", alg), slog.String("peer", peer))
+			return nil, ErrForwardedDenied
+		}
+		if err := a.confirmKeyUse(wantKey, peer, forwarded); err != nil {
 			return nil, err
 		}
 		return s.(ssh.AlgorithmSigner).SignWithAlgorithm(rand.Reader, data, alg)
@@ -233,22 +248,42 @@ func (a *Agent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
 	return a.SignWithFlags(key, data, 0)
 }
 
+func unwrapAgentKeyBlob(ak *agent.Key) []byte {
+	blob := ak.Marshal()
+	if ak.Format == key.CertAlgoMLDSA87P384 {
+		if compCert, err := key.ParseCompositeCert(blob); err == nil {
+			return compCert.InnerKey.Marshal()
+		}
+		return blob
+	}
+	if pub, err := ssh.ParsePublicKey(blob); err == nil {
+		if cert, ok := pub.(*ssh.Certificate); ok {
+			return cert.Key.Marshal()
+		}
+	}
+	return blob
+}
+
+func (a *Agent) ownsKey(wantKey []byte) bool {
+	for _, k := range a.keys {
+		if bytes.Equal(unwrapAgentKeyBlob(k.AgentKey()), wantKey) {
+			return true
+		}
+	}
+	return false
+}
+
 // confirmKeyUse prompts the user via SSH_ASKPASS when a key was added with
 // the confirm constraint (ssh-tpm-add -c). Mirrors ssh-agent(1) behaviour.
 // wantKey must be the marshalled public key with any certificate wrapper
 // already stripped, matching the comparison done in SignWithFlags.
 // peer (from peerChain) is appended to the prompt when non-empty.
-func (a *Agent) confirmKeyUse(wantKey []byte, peer string) error {
+func (a *Agent) confirmKeyUse(wantKey []byte, peer string, forwarded bool) error {
 	for _, k := range a.keys {
 		// AgentKey() may return a certificate; unwrap it so that a key
 		// added both plain and as a cert is covered by either entry's
 		// confirm constraint.
-		blob := k.AgentKey().Marshal()
-		if pub, err := ssh.ParsePublicKey(blob); err == nil {
-			if cert, ok := pub.(*ssh.Certificate); ok {
-				blob = cert.Key.Marshal()
-			}
-		}
+		blob := unwrapAgentKeyBlob(k.AgentKey())
 		if !bytes.Equal(blob, wantKey) {
 			continue
 		}
@@ -257,6 +292,9 @@ func (a *Agent) confirmKeyUse(wantKey []byte, peer string) error {
 		}
 		prompt := fmt.Sprintf("Allow use of key %s?\nKey fingerprint %s.",
 			k.GetDescription(), k.Fingerprint())
+		if forwarded {
+			prompt += "\n[FORWARDED AGENT CONNECTION]"
+		}
 		if peer != "" {
 			prompt += "\nRequested by " + peer
 		}
@@ -273,19 +311,42 @@ func (a *Agent) confirmKeyUse(wantKey []byte, peer string) error {
 	return nil
 }
 
-// connAgent threads the per-connection peer description into Sign,
-// since agent.ServeAgent does not expose the net.Conn to handlers.
+// connAgent threads the per-connection peer description and session-bind
+// forwarding state into Sign, since agent.ServeAgent does not expose the
+// net.Conn to handlers.
 type connAgent struct {
 	*Agent
-	peer string
+	peer      string
+	forwarded bool
 }
 
 func (c *connAgent) Sign(key ssh.PublicKey, data []byte) (*ssh.Signature, error) {
-	return c.Agent.signWithFlags(key, data, 0, c.peer)
+	return c.Agent.signWithFlags(key, data, 0, c.peer, c.forwarded)
 }
 
 func (c *connAgent) SignWithFlags(key ssh.PublicKey, data []byte, flags agent.SignatureFlags) (*ssh.Signature, error) {
-	return c.Agent.signWithFlags(key, data, flags, c.peer)
+	return c.Agent.signWithFlags(key, data, flags, c.peer, c.forwarded)
+}
+
+func (c *connAgent) Extension(extensionType string, contents []byte) ([]byte, error) {
+	if extensionType == sshAgentSessionBindExt {
+		isFwd, malformed := key.ParseSessionBindExtension(contents)
+		if malformed {
+			// Fail closed if a client sends a malformed session-bind payload.
+			c.forwarded = true
+			slog.Info("malformed session-bind@openssh.com; marking connection as forwarded", slog.String("peer", c.peer))
+			return nil, errors.New("malformed session-bind@openssh.com")
+		}
+		if isFwd {
+			c.forwarded = true
+			slog.Debug("marked connection as forwarded via session-bind@openssh.com", slog.String("peer", c.peer))
+		}
+		for _, ag := range c.Agent.agents {
+			_, _ = ag.Extension(extensionType, contents)
+		}
+		return []byte(""), nil
+	}
+	return c.Agent.Extension(extensionType, contents)
 }
 
 func (a *Agent) serveConn(c *net.UnixConn) {
@@ -332,8 +393,10 @@ func (a *Agent) serve() {
 	}
 }
 
-func (a *Agent) AddKey(k *key.SSHTPMKey) error {
+func (a *Agent) AddKey(k key.SSHTPMKeys) error {
 	slog.Debug("called addkey")
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.keys = append(a.keys, k)
 	return nil
 }
@@ -494,7 +557,7 @@ func LoadKeys(keyDir string, confirm bool) ([]key.SSHTPMKeys, error) {
 			return nil
 		}
 
-		k.ConfirmBeforeUse = confirm
+		k.SetConfirmBeforeUse(confirm)
 
 		keys = append(keys, k)
 		slog.Debug("added TPM key", slog.String("name", path))
@@ -505,18 +568,26 @@ func LoadKeys(keyDir string, confirm bool) ([]key.SSHTPMKeys, error) {
 			if err != nil {
 				return fmt.Errorf("failed reading certificate %s: %w", certStr, err)
 			}
-			pubKey, _, _, _, err := ssh.ParseAuthorizedKey(b)
-			if err != nil {
-				return err
+			switch tk := k.(type) {
+			case *key.SSHTPMKey:
+				pubKey, _, _, _, err := ssh.ParseAuthorizedKey(b)
+				if err != nil {
+					return err
+				}
+				cert, ok := pubKey.(*ssh.Certificate)
+				if !ok {
+					return fmt.Errorf("certificate %s is not an SSH certificate", certStr)
+				}
+				c := *tk
+				c.Certificate = cert
+				keys = append(keys, &c)
+			case *key.CompositeSSHTPMKey:
+				cert, _, err := key.ParseCompositeCertAuthorizedKey(b)
+				if err != nil {
+					return fmt.Errorf("failed parsing composite certificate %s: %w", certStr, err)
+				}
+				keys = append(keys, tk.CloneWithCert(cert))
 			}
-
-			cert, ok := pubKey.(*ssh.Certificate)
-			if !ok {
-				return err
-			}
-			c := *k
-			c.Certificate = cert
-			keys = append(keys, &c)
 			slog.Debug("added certificate", slog.String("name", path))
 		}
 		return nil

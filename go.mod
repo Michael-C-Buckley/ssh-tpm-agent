@@ -1,6 +1,6 @@
 module github.com/foxboron/ssh-tpm-agent
 
-go 1.25.0
+go 1.27.0
 
 require (
 	github.com/awnumar/memcall v0.5.0

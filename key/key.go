@@ -1,6 +1,7 @@
 package key
 
 import (
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"strings"
@@ -19,13 +20,15 @@ var (
 )
 
 type SSHTPMKeys interface {
-	Signer(*keyring.ThreadKeyring, func() ([]byte, error), func() transport.TPMCloser, func(*keyfile.TPMKey) ([]byte, *keyring.Key, error)) *SSHKeySigner
+	SSHSigner(*keyring.ThreadKeyring, func() ([]byte, error), func() transport.TPMCloser, func(SSHTPMKeys) ([]byte, *keyring.Key, error)) (ssh.AlgorithmSigner, error)
 	GetDescription() string
 	Fingerprint() string
 	AuthorizedKey() []byte
 	AgentKey() *agent.Key
 	GetTPMKey() *keyfile.TPMKey
 	GetConfirmBeforeUse() bool
+	SetConfirmBeforeUse(bool)
+	Bytes() []byte
 }
 
 // SSHTPMKey is a wrapper for TPMKey implementing the ssh.PublicKey specific parts
@@ -124,11 +127,39 @@ func (k *SSHTPMKey) GetConfirmBeforeUse() bool {
 	return k.ConfirmBeforeUse
 }
 
+func (k *SSHTPMKey) SetConfirmBeforeUse(confirm bool) {
+	k.ConfirmBeforeUse = confirm
+}
+
 func (k *SSHTPMKey) Signer(keyring *keyring.ThreadKeyring, ownerAuth func() ([]byte, error), tpm func() transport.TPMCloser, auth func(*keyfile.TPMKey) ([]byte, *keyring.Key, error)) *SSHKeySigner {
 	return NewSSHKeySigner(k, keyring, ownerAuth, tpm, auth)
 }
 
-func Decode(b []byte) (*SSHTPMKey, error) {
+func (k *SSHTPMKey) SSHSigner(kr *keyring.ThreadKeyring, ownerAuth func() ([]byte, error), tpm func() transport.TPMCloser, auth func(SSHTPMKeys) ([]byte, *keyring.Key, error)) (ssh.AlgorithmSigner, error) {
+	s, err := ssh.NewSignerFromSigner(k.Signer(
+		kr, ownerAuth, tpm,
+		func(_ *keyfile.TPMKey) ([]byte, *keyring.Key, error) {
+			return auth(k)
+		},
+	))
+	if err != nil {
+		return nil, err
+	}
+	as, ok := s.(ssh.AlgorithmSigner)
+	if !ok {
+		return nil, fmt.Errorf("signer for %s does not implement ssh.AlgorithmSigner", k.Fingerprint())
+	}
+	return as, nil
+}
+
+func Decode(b []byte) (SSHTPMKeys, error) {
+	block, _ := pem.Decode(b)
+	if block == nil {
+		return nil, fmt.Errorf("not an armored key")
+	}
+	if block.Type == CompositeKeyPEMType {
+		return DecodeComposite(b)
+	}
 	k, err := keyfile.Decode(b)
 	if err != nil {
 		return nil, err
